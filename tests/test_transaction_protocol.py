@@ -41,6 +41,19 @@ class TransactionProtocolTests(FixtureRepo):
              str(pathlib.Path(ieantn.__file__).resolve()), str(self.root),
              str(self.path), point], capture_output=True, text=True, timeout=30)
 
+    def wait_for_directory_change(self, directory: pathlib.Path, previous):
+        """Wait for the filesystem's directory-entry timestamp to advance."""
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            current = directory.stat()
+            changed = current.st_mtime_ns != previous.st_mtime_ns
+            if sys.platform != "win32":
+                changed = changed or current.st_ctime_ns != previous.st_ctime_ns
+            if changed:
+                return current
+            time.sleep(0.01)
+        self.fail(f"directory timestamps did not advance: {directory}")
+
     def crash(self, point):
         return self.child("""
 original_save = m.NodeEdit.save
@@ -408,17 +421,123 @@ edit()
             self.assertFalse(ieantn.fingerprint(False))
         self.assertFalse((self.node / "fingerprints.json").exists())
 
-    def test_progress_cache_is_not_a_source_input(self):
+    def test_directory_entry_create_delete_during_fingerprint_discards_result(self):
+        directory = self.node
+        def probe():
+            before = directory.stat()
+            transient = directory / "Auxiliary.lean"
+            transient.write_text("temporary source", encoding="utf-8")
+            after_create = self.wait_for_directory_change(directory, before)
+            transient.unlink()
+            self.wait_for_directory_change(directory, after_create)
+            return {"A.v1.main": "aa"}
+        with mock.patch.object(ieantn, "compute_fingerprints", side_effect=probe):
+            self.assertFalse(ieantn.fingerprint(False))
+        self.assertFalse((self.node / "fingerprints.json").exists())
+
+    @unittest.skipIf(sys.platform == "win32", "Windows has no inode change time")
+    def test_directory_entry_aba_with_restored_mtime_is_detected_by_ctime(self):
+        directory = self.node
+        def probe():
+            before = directory.stat()
+            transient = directory / "Auxiliary.lean"
+            transient.write_text("temporary source", encoding="utf-8")
+            after_create = self.wait_for_directory_change(directory, before)
+            transient.unlink()
+            after_delete = self.wait_for_directory_change(directory, after_create)
+            os.utime(directory, ns=(before.st_atime_ns, before.st_mtime_ns))
+            # utime restores mtime but itself advances ctime. Wait for that
+            # metadata operation before the publication comparison.
+            self.wait_for_directory_change(directory, after_delete)
+            self.assertEqual(directory.stat().st_mtime_ns, before.st_mtime_ns)
+            return {"A.v1.main": "aa"}
+        with mock.patch.object(ieantn, "compute_fingerprints", side_effect=probe):
+            self.assertFalse(ieantn.fingerprint(False))
+        self.assertFalse((self.node / "fingerprints.json").exists())
+
+    def test_directory_entry_create_delete_during_progress_discards_result(self):
+        solution = self.root / "Solutions/A.v1"
+        solution.mkdir(parents=True)
+        (solution / "Solution.lean").write_text("theorem x : True := by trivial")
+        metadata = self.node / "formalization.yaml"
+        before = metadata.read_bytes()
         def probe(_node):
-            cache = self.root / "Solutions/A.v1/.lake/cache"
-            cache.parent.mkdir(parents=True)
-            cache.write_text("build cache", encoding="utf-8")
+            previous = solution.stat()
+            transient = solution / "Auxiliary.lean"
+            transient.write_text("temporary source", encoding="utf-8")
+            after_create = self.wait_for_directory_change(solution, previous)
+            transient.unlink()
+            self.wait_for_directory_change(solution, after_create)
             return True, ["Solution.lean:5"], {"A.v1.challenge_main": False}
-        # A solution root may not appear during a real probe: it is already
-        # present when the probe starts. Only the excluded cache is new.
-        (self.root / "Solutions/A.v1").mkdir(parents=True)
+        with mock.patch.object(ieantn, "solution_holes", side_effect=probe):
+            self.assertFalse(ieantn.progress("A.v1", True))
+        self.assertEqual(metadata.read_bytes(), before)
+
+    def test_first_time_lake_creation_invalidates_once_then_warm_cache_is_excluded(self):
+        solution = self.root / "Solutions/A.v1"
+        solution.mkdir(parents=True)
+        (solution / "Solution.lean").write_text("theorem x : True := by trivial")
+        lake = solution / ".lake"
+        metadata = self.node / "formalization.yaml"
+        before = metadata.read_bytes()
+        def cold_probe(_node):
+            previous = solution.stat()
+            lake.mkdir()
+            self.wait_for_directory_change(solution, previous)
+            (lake / "cache").mkdir()
+            (lake / "cache" / "build.bin").write_bytes(b"cold cache")
+            return True, ["Solution.lean:5"], {"A.v1.challenge_main": False}
+        with mock.patch.object(ieantn, "solution_holes", side_effect=cold_probe):
+            self.assertFalse(ieantn.progress("A.v1", True))
+        self.assertEqual(metadata.read_bytes(), before)
+        def warm_probe(_node):
+            (lake / "cache" / "build.bin").write_bytes(b"updated cache")
+            (lake / "cache" / "new.olean").write_bytes(b"olean")
+            return True, ["Solution.lean:5"], {"A.v1.challenge_main": False}
+        with mock.patch.object(ieantn, "solution_holes", side_effect=warm_probe):
+            self.assertTrue(ieantn.progress("A.v1", True))
+
+    def test_progress_cache_is_not_a_source_input(self):
+        solution = self.root / "Solutions/A.v1"
+        solution.mkdir(parents=True)
+        # The excluded cache root exists before the probe. Creating and
+        # changing files below it must not alter the covered solution tree.
+        (solution / ".lake").mkdir()
+        def probe(_node):
+            cache = solution / ".lake/cache"
+            cache.mkdir()
+            (cache / "build.bin").write_bytes(b"build cache")
+            (cache / "build.bin").write_bytes(b"updated build cache")
+            return True, ["Solution.lean:5"], {"A.v1.challenge_main": False}
         with mock.patch.object(ieantn, "solution_holes", side_effect=probe):
             self.assertTrue(ieantn.progress("A.v1", True))
+
+    def test_axiom_probe_file_is_not_written_into_the_solution(self):
+        # The probe of `progress` must not create and delete a file inside the
+        # solution: the directory stamp would see that and discard every run.
+        solution = self.root / "Solutions/A.v1"
+        solution.mkdir(parents=True)
+        (solution / "lakefile.toml").write_text("", encoding="utf-8")
+        (solution / "comparator.json").write_text(
+            json.dumps({"theorem_names": ["A.v1.challenge_main"]}), encoding="utf-8")
+        before = sorted(p.name for p in solution.iterdir())
+        stamp = solution.stat()
+        probes = []
+        def run(command, cwd=None, **_kwargs):
+            if pathlib.Path(command[-1]).name.startswith("_ieantn_axioms_"):
+                probes.append(pathlib.Path(command[-1]))
+                self.assertEqual(sorted(p.name for p in solution.iterdir()), before)
+                return subprocess.CompletedProcess(
+                    command, 0, "'A.v1.challenge_main' depends on axioms: [propext]\n", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        with mock.patch.object(ieantn.subprocess, "run", side_effect=run):
+            result = ieantn.solution_holes("A.v1")
+        self.assertEqual(result, (True, [], {"A.v1.challenge_main": True}))
+        self.assertEqual(len(probes), 1)
+        self.assertTrue(probes[0].is_absolute())
+        self.assertNotIn(solution.resolve(), probes[0].resolve().parents)
+        self.assertFalse(probes[0].exists())
+        self.assertEqual(solution.stat().st_mtime_ns, stamp.st_mtime_ns)
 
     def test_missing_second_receipt_fingerprint_rolls_back_first(self):
         self.write_node("A.v1", LITERATURE + LITERATURE.replace("main", "second"))

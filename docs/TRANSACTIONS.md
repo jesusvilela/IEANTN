@@ -43,20 +43,25 @@ documentation is a derived view, not part of this write-ahead log.
   conservative: even unrelated participating edits invalidate the probe.
   A separate SHA-256 content stamp captures the local IEANTN tree, IEANTN.lean,
   Tools, root Lean toolchain and Lake configuration/manifest, and for progress
-  the selected solution tree. Each file also contributes its modification
-  time and, off Windows, its inode change time: equal bytes do not show an
-  unchanged history, and a change reverted during the probe (ABA) would
-  otherwise publish a result computed from the transient text. The change
-  time cannot be reset with `utime`, so restoring both bytes and mtime is
-  still caught. The check rejects any such change in these roots before
-  publication. Symlinks and special files in this scope are refused. .lake,
-  .git and __pycache__ are excluded. This is not the transitive Lean
-  dependency closure: installed packages, other local path dependencies,
+  the selected solution tree. Each traversed file and directory contributes
+  its modification time and, off Windows, its inode change time. Directory
+  timestamps detect a transient child create/delete even when the final child
+  list and all surviving file contents are identical. On POSIX, restoring
+  bytes and mtime with `utime` does not reset inode ctime. Symlinks and
+  special files in this scope are refused. The `.lake` subtree, `.git` and
+  `__pycache__` remain excluded. Creating the `.lake` directory itself
+  changes its parent solution-directory timestamps and conservatively rejects
+  that first cold-cache probe; once `.lake` exists, changes below it are
+  excluded and do not invalidate subsequent probes. This is not the transitive
+  Lean dependency closure: installed packages, other local path dependencies,
   cache concurrency, a change and revert within one coarse timestamp tick,
   a reset system clock, ABA on Windows with mtime restored, and edits racing
   the final comparison remain outside the guarantee. A build which updates
-  or merely rewrites a covered file, or a `touch`, requires a retry. Do not
-  delete the runtime directory during a probe.
+  or merely rewrites a covered file or directory, or a `touch`, requires a
+  retry. Nothing may create scratch files in a covered directory during a
+  probe, so the axiom probe of `progress` is written to a temporary directory
+  outside the solution; an editor's swap or backup file there forces a retry.
+  Do not delete the runtime directory during a probe.
 - External editors and Git are not locked. The before/after comparison is not
   an OS compare-and-swap; concurrent nonparticipants can race the check.
   Equal byte states cannot identify who wrote them. File ownership, ACLs,
@@ -72,6 +77,21 @@ documentation is a derived view, not part of this write-ahead log.
 - The journal is recovery metadata, not an evidence receipt. It cannot certify
   Lean statements or grant a designation that the existing verification and
   review policy would not permit.
+
+## Untested scenarios
+
+The following are not validated. They are known limits of this change, not
+gaps hidden by the evidence below.
+
+- **Windows.** No part of the protocol has run on Windows: not the `msvcrt`
+  lock path, not `os.replace` over an open file, not recovery. Windows has
+  no directory fsync through this implementation, and `st_ctime` there is
+  creation time, so ABA with mtime restored is not caught on Windows.
+- **Physical power loss.** Durability rests on fsync ordering and has been
+  checked only by process kills and by a model that replays traced syscalls
+  into the crash states POSIX or ordered-metadata filesystems allow. No
+  machine or VM has been powered off mid-transaction, and device write caches
+  or filesystems that do not honour fsync are not covered.
 
 ## Validation gates
 
@@ -194,3 +214,46 @@ Same Linux container; no hosted CI.
   the failure it is looking for. Physical power loss, device write caches,
   and filesystems that do not honour fsync are not covered.
 - **Windows.** Not tested: no Windows machine was available.
+
+
+### Directory-entry ABA follow-up (baseline 789d3b1)
+
+A further local reproduction showed that the file-level stamp missed a
+transient Lean source create/delete in a covered directory: the final child
+list and surviving file contents were identical. The probe now includes
+directory mtime and, off Windows, ctime. Five focused Linux tests pass:
+core-tree create/delete, solution-tree create/delete, restored directory mtime
+caught by ctime, excluded warm-cache mutations, and first-time `.lake`
+creation followed by a stable warm-cache retry. The first cold-cache probe is
+conservatively discarded because creating `.lake` changes the solution
+directory; the next run is stable. The baseline miss and repaired detection
+were also exercised in an isolated harness. The 10-case focused harness passed
+25 consecutive runs (250 test executions) on Linux overlayfs; the 10 tests also pass on Linux tmpfs. The full
+repository suite, Pyright, Lean and Windows have not been rerun in this
+environment after this final change; no hosted CI was used.
+
+A further POSIX regression explicitly restores the directory's original mtime
+after the transient create/delete. The probe still rejects publication because
+the directory ctime changes and cannot be reset with `utime`. This control is
+skipped on Windows, where `st_ctime` is creation time rather than inode
+change time.
+
+### Progress probe self-invalidation (baseline 874c6a6)
+
+With directory times stamped, a real `progress --write` on
+`ZetaZeroLocations.v11` (warm cache) was refused on every run: the axiom
+probe created and deleted `_ieantn_axioms_*.lean` inside the solution, which
+is precisely a directory-entry ABA. The mocked progress tests replace
+`solution_holes`, so they could not see it. The probe file now lives in a
+temporary directory outside the solution; `lake env lean` resolves the import
+through LEAN_PATH. A new test fails before this change and passes after it,
+checking that the solution's listing and mtime are unchanged while the probe
+runs. Two fakes that matched the probe by its bare file name now match its
+basename, with their assertions unchanged.
+
+After the change: 621 tests OK, `pyright@1.1.413` 0 errors, `lake build`
+ok; a clean `fingerprint` rewrites 0 of 94 files; two consecutive warm
+`progress --write` runs publish `remaining_holes: 0` on both conclusions; a
+`lake` shim that creates and deletes `Auxiliary.lean` during the hash step
+(node directory) or the solution build is refused, with nothing written. No
+hosted CI was used.
