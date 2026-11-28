@@ -555,10 +555,101 @@ def edit_yaml(path: pathlib.Path):
             "error: the node-editing commands need ruamel.yaml, which preserves comments\n"
             "       (pip install ruamel.yaml).  The read-only checks do not."
         )
-    writer = YAML()
-    writer.preserve_quotes = True
-    writer.width = 100
-    return writer, writer.load(path.read_text(encoding="utf-8"))
+    return _round_trip_writer(YAML, path.read_text(encoding="utf-8"))
+
+
+YAML_WIDTH = 100
+"""Where new plain and quoted scalars wrap, and where `folded_scalar` folds new text."""
+
+
+def _sequence_offset(text: str) -> int:
+    """How far this file indents a block sequence past the key that opens it: 0 or 2.
+
+    The node files are written both ways -- `conclusions:` followed by `- id:` in most, by
+    `  - id:` in the rest -- and ruamel applies one setting to the whole document, so it has to
+    be read off the file before dumping, or every list in the other style is rewritten.
+    """
+    previous = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        item = re.match(r"( *)- ", line)
+        if item and previous is not None and previous.rstrip().endswith(":"):
+            return max(0, len(item.group(1)) - (len(previous) - len(previous.lstrip())))
+        previous = line
+    return 0
+
+
+def _round_trip_writer(yaml_class, text: str):
+    """A ruamel writer that reproduces *text* byte for byte when nothing is changed.
+
+    Three things would otherwise churn an untouched file:
+
+    * Sequence indentation, which `_sequence_offset` reads off the file.
+    * Folded (`>`) scalars. ruamel records where the file folds them and refolds there, but
+      would also fold any line longer than the width. The emitter below turns that second
+      folding off; new folded text is folded by `folded_scalar` instead.
+    * Plain and quoted scalars, whose line breaks ruamel does not record: it rewraps them at the
+      width. Most files were last written by this tool at `YAML_WIDTH`, but a few hold longer
+      hand-written lines, so for those the width is raised to the file's longest line.
+
+    The candidates are tried in that order, and the first whose no-op dump equals *text* is used.
+    If none does, the first is used, and the edit may reformat more than it changes.
+    """
+    from ruamel.yaml.emitter import RoundTripEmitter
+
+    class Emitter(RoundTripEmitter):
+        def write_folded(self, text, comment):
+            width, self.best_width = self.best_width, sys.maxsize
+            try:
+                super().write_folded(text, comment)
+            finally:
+                self.best_width = width
+
+    offset = _sequence_offset(text)
+    longest = max((len(line) for line in text.splitlines()), default=0)
+    writers = []
+    for width in dict.fromkeys((YAML_WIDTH, max(YAML_WIDTH, longest))):
+        writer = yaml_class()
+        writer.Emitter = Emitter
+        writer.preserve_quotes = True
+        writer.width = width
+        writer.indent(mapping=2, sequence=offset + 2, offset=offset)
+        writers.append(writer)
+        dumped = io.StringIO()
+        writer.dump(writer.load(text), dumped)
+        if dumped.getvalue() == text:
+            break
+    else:
+        writer = writers[0]
+    return writer, writer.load(text)
+
+
+def folded_scalar(text: str, indent: int):
+    """*text* as a `>` scalar folded at `YAML_WIDTH`, for content indented by *indent* spaces.
+
+    `_round_trip_writer` folds a block scalar only where it is told to, so new folded text must
+    carry its fold points.
+    """
+    from ruamel.yaml.scalarstring import FoldedScalarString
+
+    folds = []
+    start = 0  # where the current output line starts, in *text*
+    candidate = None  # the last space on it that a fold may replace
+    for at, char in enumerate(text):
+        if char == "\n":
+            start, candidate = at + 1, None
+            continue
+        if indent + at - start >= YAML_WIDTH and candidate is not None:
+            folds.append(candidate)
+            start, candidate = candidate + 1, None
+        if (char == " " and 0 < at < len(text) - 1
+                and not text[at - 1].isspace() and not text[at + 1].isspace()):
+            candidate = at
+    scalar = FoldedScalarString(text)
+    scalar.fold_pos = folds
+    return scalar
 
 
 _EDIT_ACTIVE = contextvars.ContextVar("ieantn_edit_active", default=False)
@@ -6498,8 +6589,6 @@ def deactivate(node_ids: list[str], reason: str) -> bool:
         print("deactivate those too, or drop the edges first.")
         return False
 
-    from ruamel.yaml.scalarstring import FoldedScalarString
-
     for node_id in node_ids:
         path = everything[node_id]["_dir"] / "formalization.yaml"
         writer, data = edit_yaml(path)
@@ -6510,7 +6599,7 @@ def deactivate(node_ids: list[str], reason: str) -> bool:
         trailing = meta.ca.items.pop("status", None)
         at = list(meta).index("status") + 1
         meta.insert(at, "status_before_deactivation", meta.get("status"))
-        meta.insert(at + 1, "inactive_reason", FoldedScalarString(reason))
+        meta.insert(at + 1, "inactive_reason", folded_scalar(reason, indent=4))
         meta.insert(at + 2, "deactivated", datetime.date.today().isoformat())
         meta["status"] = INACTIVE
         if trailing is not None:
