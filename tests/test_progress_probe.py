@@ -17,12 +17,12 @@ class TestProgressProbe(FixtureRepo):
     def run_probe(self, directory, fail=False):
         observed = []
         def run(args, **kwargs):
-            if args[:3] == ["lake", "env", "lean"]:
-                text = (directory / args[3]).read_text()
-                if "#print axioms" in text:
-                    observed.append(text)
-                    return ieantn.subprocess.CompletedProcess(args, int(fail),
-                        "'A.v1.challenge_main' depends on axioms: [propext]\n", "")
+            if args == ["lake", "env", "lean", "--stdin"]:
+                text = kwargs["input"]
+                self.assertIn("#print axioms", text)
+                observed.append(text)
+                return ieantn.subprocess.CompletedProcess(args, int(fail),
+                    "'A.v1.challenge_main' depends on axioms: [propext]\n", "")
             return ieantn.subprocess.CompletedProcess(args, 0, "", "")
         with unittest.mock.patch.object(ieantn.subprocess, "run", side_effect=run):
             result = ieantn.solution_holes("A.v1")
@@ -63,7 +63,7 @@ class TestProgressProbe(FixtureRepo):
             if args[:3] == ["lake", "env", "lean"]:
                 source = args[3]
                 checked_sources.append(source)
-                if source.startswith("_ieantn_axioms_"):
+                if source == "--stdin":
                     output = "'A.v1.challenge_main' does not depend on any axioms\n"
                 elif source in ("First/Lemmas.lean", "Second/Lemmas.lean"):
                     output = f"{source}:1:0: warning: declaration uses 'sorry'\n"

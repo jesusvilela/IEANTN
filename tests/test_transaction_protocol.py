@@ -411,12 +411,11 @@ edit()
     def test_progress_cache_is_not_a_source_input(self):
         def probe(_node):
             cache = self.root / "Solutions/A.v1/.lake/cache"
-            cache.parent.mkdir(parents=True)
             cache.write_text("build cache", encoding="utf-8")
             return True, ["Solution.lean:5"], {"A.v1.challenge_main": False}
-        # A solution root may not appear during a real probe: it is already
-        # present when the probe starts. Only the excluded cache is new.
-        (self.root / "Solutions/A.v1").mkdir(parents=True)
+        # Only changes inside an existing excluded cache are invisible.
+        # Creating the cache root changes its covered parent and requires a retry.
+        (self.root / "Solutions/A.v1/.lake").mkdir(parents=True)
         with mock.patch.object(ieantn, "solution_holes", side_effect=probe):
             self.assertTrue(ieantn.progress("A.v1", True))
 

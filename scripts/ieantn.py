@@ -758,6 +758,16 @@ def _probe_digest(node: str | None) -> str:
             digest.update(b"M")
             return
         mode = status.st_mode
+        # Directory entries can also change and revert (create/unlink or rename).
+        # Stamp the parent as well as each file. Changes inside an existing
+        # excluded cache are invisible, but creating the cache itself requires
+        # a retry because the covered parent changed.
+        if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
+            times = [status.st_mtime_ns]
+            if sys.platform != "win32":
+                times.append(status.st_ctime_ns)
+            for value in times:
+                digest.update(value.to_bytes(16, "big", signed=True))
         if stat.S_ISDIR(mode):
             digest.update(b"D")
             for child in sorted(path.iterdir()):
@@ -766,15 +776,6 @@ def _probe_digest(node: str | None) -> str:
         elif stat.S_ISREG(mode):
             digest.update(b"F")
             digest.update(hashlib.sha256(path.read_bytes()).digest())
-            # Equal bytes do not mean an unchanged history: a change reverted
-            # during the probe (ABA) leaves the content stamp intact. Writing
-            # moves the change time, which, unlike mtime, utime cannot reset.
-            # Windows reports creation time there, so fall back to mtime.
-            times = [status.st_mtime_ns]
-            if sys.platform != "win32":
-                times.append(status.st_ctime_ns)
-            for value in times:
-                digest.update(value.to_bytes(16, "big", signed=True))
         else:
             raise ValueError(f"unsupported probe input: {path}")
 
@@ -1632,21 +1633,13 @@ def solution_holes(node: str) -> tuple[bool, list[str], dict[str, bool]] | None:
     if not names:
         return (True, holes, {})
 
-    # Use an exclusive temporary file: a contributor may already have a scratch file named
-    # `_ieantn_axioms.lean`, and a progress report must never overwrite or delete it.
-    with tempfile.NamedTemporaryFile(mode="w", prefix="_ieantn_axioms_", suffix=".lean",
-                                     dir=directory, encoding="utf-8", delete=False) as handle:
-        probe = pathlib.Path(handle.name)
-    try:
-        module = settings.get("solution_module") or "Solution"
-        probe.write_text(f"import {module}\n"
-                         + "".join(f"#print axioms {name}\n" for name in names),
-                         encoding="utf-8", newline="\n")
-        checked = subprocess.run(["lake", "env", "lean", probe.name], cwd=directory,
-                                 capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace")
-    finally:
-        probe.unlink(missing_ok=True)
+    # Lean supports stdin. Do not create and unlink a source file in the
+    # solution tree: that would change the directory stamp during every probe.
+    module = settings.get("solution_module") or "Solution"
+    probe = f"import {module}\n" + "".join(f"#print axioms {name}\n" for name in names)
+    checked = subprocess.run(["lake", "env", "lean", "--stdin"], cwd=directory,
+                             input=probe, capture_output=True, text=True, encoding="utf-8",
+                             errors="replace")
     seen = (checked.stdout or "") + (checked.stderr or "")
     if checked.returncode != 0:
         print("  the axiom probe failed; progress cannot be recorded until it succeeds")

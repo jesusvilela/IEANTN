@@ -43,20 +43,23 @@ documentation is a derived view, not part of this write-ahead log.
   conservative: even unrelated participating edits invalidate the probe.
   A separate SHA-256 content stamp captures the local IEANTN tree, IEANTN.lean,
   Tools, root Lean toolchain and Lake configuration/manifest, and for progress
-  the selected solution tree. Each file also contributes its modification
-  time and, off Windows, its inode change time: equal bytes do not show an
-  unchanged history, and a change reverted during the probe (ABA) would
-  otherwise publish a result computed from the transient text. The change
-  time cannot be reset with `utime`, so restoring both bytes and mtime is
-  still caught. The check rejects any such change in these roots before
-  publication. Symlinks and special files in this scope are refused. .lake,
-  .git and __pycache__ are excluded. This is not the transitive Lean
-  dependency closure: installed packages, other local path dependencies,
-  cache concurrency, a change and revert within one coarse timestamp tick,
-  a reset system clock, ABA on Windows with mtime restored, and edits racing
-  the final comparison remain outside the guarantee. A build which updates
-  or merely rewrites a covered file, or a `touch`, requires a retry. Do not
-  delete the runtime directory during a probe.
+  the selected solution tree. Covered files and directories contribute
+  their modification time and, off Windows, inode change time. This detects
+  observed timestamp changes even when bytes and directory listings return
+  to their original state (ABA). POSIX change time cannot be reset with
+  `utime`. The axiom probe uses Lean's `--stdin` instead of a temporary
+  source file, so it does not change its own directory stamp.
+  Symlinks and special files in scope are refused. Changes inside existing
+  .lake, .git and __pycache__ directories are excluded; creation or removal
+  of an excluded directory directly under a covered directory changes the
+  parent's stamp and requires a retry. A cold build may therefore need one
+  extra invocation, or more if it continues to change covered inputs.
+  This is not the transitive Lean dependency closure: installed packages,
+  other local path dependencies, cache concurrency, changes within a coarse
+  timestamp tick, a reset system clock, ABA on Windows with mtime restored,
+  and edits racing the scan or final publication remain outside the guarantee.
+  Rewriting or touching a covered input requires a retry. Do not delete the
+  runtime directory during a probe.
 - External editors and Git are not locked. The before/after comparison is not
   an OS compare-and-swap; concurrent nonparticipants can race the check.
   Equal byte states cannot identify who wrote them. File ownership, ACLs,
@@ -194,3 +197,28 @@ Same Linux container; no hosted CI.
   the failure it is looking for. Physical power loss, device write caches,
   and filesystems that do not honour fsync are not covered.
 - **Windows.** Not tested: no Windows machine was available.
+
+
+### Directory-entry ABA follow-up (baseline 789d3b1)
+
+The previous file-time stamp did not record directory times. A file created
+and deleted during a probe could therefore escape the stamp. Adding directory
+times alone would reject the normal progress probe, which created and removed
+its own temporary Lean input file. The follow-up stamps directory times and
+passes the axiom query to Lean via stdin instead.
+
+Offline validation on Linux (Python 3.13.5, PyYAML 6.0.3, ruamel.yaml 0.18.17):
+the uploaded upstream archive matched the known 1819-blob inventory;
+the merged script and both transaction test modules were reconstructed and
+matched their exact Git blob hashes. Seven focused tests ran against the
+merged script and its repair: the former failed five (four transient-source
+cases, plus the deliberately more conservative cold-cache policy); the latter
+passed all seven. One case exercises the real Python source enumeration and
+reports a simulated sorry warning from a proof that vanishes before publication.
+The full Python suite passed 623/623 in 33.923 seconds; compileall succeeded;
+ieantn.py check passed, with the existing missing-issue warning. Lean/Lake
+calls in these focused tests are mocked. The pinned Lean Shell.lean source
+supports --stdin, but no real Lean/Lake build, fingerprint or progress run
+or Pyright run was possible in this container; DNS and tool availability
+blocked them. No hosted CI ran. Windows and physical power loss remain
+unvalidated. The earlier crash-state results apply to the earlier commit.
