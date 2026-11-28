@@ -181,6 +181,12 @@ class EvidenceGraph:
                 entry["evidence"] = "lean-comparator-drifted"
             elif entry["receipt"]["state"] != "green":
                 entry["evidence"] = "lean-comparator-stale"
+        # A refutation belongs to the statement, not to the selected route.
+        # Hypothetically changing the designation cannot withdraw it.
+        if old["evidence"] == "refuted":
+            entry["evidence"] = "refuted"
+            warnings.append("The conclusion remains refuted; changing its justification "
+                            "does not resolve the counterexample.")
         after = EvidenceGraph(proposed)
         changes = []
         for current in sorted(self.downstream(key) | after.downstream(key)):
@@ -210,6 +216,7 @@ def impact(before, after):
             for field, label in [
                 ("fingerprint", "statement"), ("requirements", "requirements"),
                 ("designated", "designation"), ("receipt", "receipt-health"),
+                ("evidence", "evidence"),
             ]:
                 if old.get(field) != new.get(field):
                     reasons.append(label)
@@ -235,6 +242,8 @@ def impact(before, after):
                 repairs.append("Review the restated conclusion against its source.")
         if "receipt-health" in reasons:
             repairs.append("Inspect the receipt assessment; only fresh official verification restores a broken receipt.")
+        if "evidence" in reasons and after.records[key]["evidence"] == "refuted":
+            repairs.append("This conclusion is refuted; review the counterexample and reroute consumers.")
         if "requirements" in reasons or "unproved-leaves" in reasons:
             repairs.append("Review every gained leaf; a proposed bridge needs its own checked implication.")
         paths = []

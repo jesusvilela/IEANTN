@@ -64,12 +64,13 @@ assumptions below it. This is a record of dependencies, not a probability.
 reports leaves gained or discharged for the conclusion and its downstream
 consumers. It does not designate that spare, invent a trust score, or write
 metadata. A spare Lean route with no receipt assessment stays an unproved leaf.
-Cycles and unknown premises are errors.
+A refutation belongs to the statement and is never withdrawn by selecting a
+spare. Cycles and unknown premises are errors.
 
 ## Transitive impact
 
 `impact --base before.json` compares two exports. It names statement,
-requirement, designation and receipt-health changes, a witness path to each
+requirement, designation, effective evidence and receipt-health changes, a witness path to each
 downstream consumer, and repair advice derived from that change. `ieantn.py
 diff` remains the enforcement gate. Advice does not claim a proposed bridge
 has been proved.
@@ -94,3 +95,20 @@ cost never counts as zero inside a finite budget. `known_selected_seconds`
 totals only known selected estimates, not a guaranteed porting cost. The output
 keeps `"dispatches": false` and `"costs_are_estimates": true`: planning never
 dispatches verification, which remains a human act.
+
+## Adversarial checks (local)
+
+The evidence queries have a bounded, deterministic adversarial test suite.
+It generates mixed-evidence DAGs at several sizes and densities, checks leaf
+sets and downstream reach against a separate transitive-closure oracle, checks
+shortest witnesses, permutes record and requirement order, and injects cycles,
+unknown premises and refutation transitions. Failed subtests identify their
+seed and parameters. Run it without Lean or network access:
+
+```sh
+python -m unittest discover -s tests -p test_evidence_adversarial.py
+```
+
+This checks the interpretation of the exported graph, not the truth of a
+number-theoretic statement or the validity of a receipt. It never writes node
+metadata or changes evidence designations.
