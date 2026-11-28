@@ -3,12 +3,15 @@
 Run without Lean or network access:
     python -m unittest discover -s tests -p test_evidence_adversarial.py
 """
+import contextlib
 import copy
+import io
 import itertools
 import random
 import unittest
 
 from test_evidence_queries import document, entry, query
+from test_ieantn import FixtureRepo, LITERATURE, REFUTED, bridged, ieantn, importing
 
 
 # Deliberately independent of the implementation's topological traversal:
@@ -134,3 +137,31 @@ class AdversarialEvidenceTests(unittest.TestCase):
         self.assertEqual(findings["A.v1.main"]["downstream"], ["B.v1.main"])
         self.assertTrue(any("refuted" in advice for advice in findings["A.v1.main"]["repair_advice"]))
         self.assertEqual(query.impact(before, before)["changes"], [])
+
+
+class RefutationProjectionTests(FixtureRepo):
+    def test_refuted_bridge_is_visible_in_export_and_report(self):
+        self.write_node("A.v1", LITERATURE)
+        self.write_bridge()
+        self.write_node("B.v1", bridged("A.v1.main") +
+                        "  refuted:\n    issue: 1\n    counterexample: fixture\n")
+        self.write_node("C.v1", importing("B.v1"))
+        self.generate()
+        self.assertTrue(ieantn.check_graph())
+        snapshot = ieantn.evidence_snapshot()
+        graph = query.EvidenceGraph(snapshot)
+        for row in snapshot["conclusions"]:
+            self.assertEqual(set(row["unproved_leaves"]), graph.leaves[row["key"]])
+        self.assertEqual(graph.leaves["C.v1.main"], {"A.v1.main", "B.v1.main", "C.v1.main"})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertTrue(ieantn.report())
+        self.assertIn("B.v1.main  [refuted]", output.getvalue())
+
+    def test_report_labels_refuted_claims_not_their_old_justification(self):
+        self.write_node("A.v1", REFUTED)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertTrue(ieantn.report())
+        self.assertIn("A.v1.main  [refuted]", output.getvalue())
+        self.assertNotIn("A.v1.main  [literature]", output.getvalue())

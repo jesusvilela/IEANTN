@@ -3315,8 +3315,9 @@ def report() -> bool:
         if kind == "bridged":
             for source in bridge_sources(justification):
                 result |= leaves(source, seen, stack)
-        elif kind not in VERIFIED_KINDS:
-            note = f"  [{kind}]" + (f", {spares} other justification(s) available" if spares else "")
+        if conclusion.get("refuted") or (kind != "bridged" and kind not in VERIFIED_KINDS):
+            label = REFUTED_KIND if conclusion.get("refuted") else kind
+            note = f"  [{label}]" + (f", {spares} other justification(s) available" if spares else "")
             result.add(f"{key}{note}")
         for dependency in conclusion.get("imports") or []:
             result |= leaves(f"{dependency.get('node')}.{dependency.get('conclusion')}", seen, stack)
@@ -5382,10 +5383,12 @@ def unjustified_leaves(index: dict, key: str, seen: set[str] | None = None,
     if justification.get("kind") == "bridged":
         for source in bridge_sources(justification):
             found += unjustified_leaves(index, source, seen, stack)
-    elif (
+    # A recorded refutation overrides the designated route; retain its own
+    # leaf as well as the premises of that route, matching the query consumer.
+    if conclusion.get("refuted") or (justification.get("kind") != "bridged" and (
         justification.get("kind") not in VERIFIED_KINDS
         or (receipt_state(key, conclusion) or (None, ""))[0] == "BROKEN"
-    ):
+    )):
         found.append(key)
     for dependency in conclusion.get("imports") or []:
         found += unjustified_leaves(

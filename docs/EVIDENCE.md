@@ -22,7 +22,10 @@ premises are needed **together**. An import has `relation: "import"`; a
 designated bridge source has `relation: "bridge"`. Alternate justifications
 are recorded under `justifications` and do not add requirements until designated.
 An unproved claim can be a leaf while also having upstream requirements: the
-claim itself has not been proved from those requirements.
+claim itself has not been proved from those requirements. A refuted conclusion
+remains an unproved leaf even if it designates a bridge, and the report labels
+it as refuted rather than by its old justification. Its recorded premises
+remain visible. This does not change the separate merge enforcement policy.
 
 Example consumer:
 
