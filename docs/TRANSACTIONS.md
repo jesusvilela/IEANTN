@@ -43,27 +43,20 @@ documentation is a derived view, not part of this write-ahead log.
   conservative: even unrelated participating edits invalidate the probe.
   A separate SHA-256 content stamp captures the local IEANTN tree, IEANTN.lean,
   Tools, root Lean toolchain and Lake configuration/manifest, and for progress
-  the selected solution tree. Each file and each directory also contributes
-  its modification time and, off Windows, its inode change time. Equal bytes
-  do not show an unchanged history: a change reverted during the probe (ABA)
-  would otherwise publish a result computed from the transient text, and a
-  file created and deleted while the build saw it (directory-entry ABA)
-  leaves the final listing unchanged. Writing a file, or adding or removing a
-  directory entry, moves these times; the change time cannot be reset with
-  `utime`, so restoring bytes and mtime is still caught. The check rejects
-  any such change in these roots before publication. Consequently nothing
-  may create scratch files in a covered directory during a probe: the axiom
-  probe of `progress` is written to a temporary directory outside the
-  solution, and `progress` creates the solution's `.lake` before capture so
-  a cold build does not move the root's times. Symlinks and special files in
-  this scope are refused. .lake, .git and __pycache__ are excluded. This is
-  not the transitive Lean dependency closure: installed packages, other
-  local path dependencies, cache concurrency, a change and revert within one
-  coarse timestamp tick, a reset system clock, ABA on Windows with mtime
-  restored, and edits racing the final comparison remain outside the
-  guarantee. A build which updates or merely rewrites a covered file, an
-  editor's swap or backup file in a covered directory, or a `touch`,
-  requires a retry. Do not delete the runtime directory during a probe.
+  the selected solution tree. Each file also contributes its modification
+  time and, off Windows, its inode change time: equal bytes do not show an
+  unchanged history, and a change reverted during the probe (ABA) would
+  otherwise publish a result computed from the transient text. The change
+  time cannot be reset with `utime`, so restoring both bytes and mtime is
+  still caught. The check rejects any such change in these roots before
+  publication. Symlinks and special files in this scope are refused. .lake,
+  .git and __pycache__ are excluded. This is not the transitive Lean
+  dependency closure: installed packages, other local path dependencies,
+  cache concurrency, a change and revert within one coarse timestamp tick,
+  a reset system clock, ABA on Windows with mtime restored, and edits racing
+  the final comparison remain outside the guarantee. A build which updates
+  or merely rewrites a covered file, or a `touch`, requires a retry. Do not
+  delete the runtime directory during a probe.
 - External editors and Git are not locked. The before/after comparison is not
   an OS compare-and-swap; concurrent nonparticipants can race the check.
   Equal byte states cannot identify who wrote them. File ownership, ACLs,
@@ -201,30 +194,3 @@ Same Linux container; no hosted CI.
   the failure it is looking for. Physical power loss, device write caches,
   and filesystems that do not honour fsync are not covered.
 - **Windows.** Not tested: no Windows machine was available.
-
-### Directory-entry ABA follow-up (baseline 8047249)
-
-Review found that directories contributed only their listing, so a file
-created and deleted during a probe (for example a transient `Auxiliary.lean`
-picked up by `solution_holes`' recursive scan) left the stamp unchanged. The
-`progress` probe did this itself: its `_ieantn_axioms_*.lean` file was created
-and deleted inside the solution. Directory times are now stamped, that probe
-file is written outside the solution, and `progress` creates `.lake` before
-capture.
-
-- Four new unit tests (transient file during fingerprint; during progress;
-  progress still publishes when the probe creates nothing; the axiom probe
-  never appears in the solution) fail before the change and pass after it.
-  The `.lake` cache control still publishes. Two fakes that matched the probe
-  by its bare file name now match its basename; their assertions are unchanged.
-- Full suite 620 OK, `pyright@1.1.413` 0 errors, `lake build` ok. `check`
-  fails only on receipt provenance, identically without this change: the
-  receipts name `teorth/IEANTN` and this checkout's remote is a fork.
-- Real Lean: a clean `fingerprint` rewrote 0 of 94 files; a `lake` shim that
-  created and deleted `Auxiliary.lean` in a node directory during
-  `ieantn_hash` was refused. Warm `progress --write` on
-  `ZetaZeroLocations.v11` published `remaining_holes: 0` on both conclusions
-  and left no probe file; the same shim in the solution directory during its
-  build was refused with `formalization.yaml` untouched. A real cold-cache
-  `progress` run (no `.lake`, so a full dependency fetch) was not completed;
-  the cold case rests on the unit tests.
