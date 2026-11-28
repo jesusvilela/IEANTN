@@ -411,7 +411,9 @@ edit()
     def test_progress_cache_is_not_a_source_input(self):
         def probe(_node):
             cache = self.root / "Solutions/A.v1/.lake/cache"
-            cache.parent.mkdir(parents=True)
+            # `progress` creates `.lake` before stamping, so a cold cache does not
+            # change the solution root's directory times mid-probe.
+            cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text("build cache", encoding="utf-8")
             return True, ["Solution.lean:5"], {"A.v1.challenge_main": False}
         # A solution root may not appear during a real probe: it is already
@@ -419,6 +421,65 @@ edit()
         (self.root / "Solutions/A.v1").mkdir(parents=True)
         with mock.patch.object(ieantn, "solution_holes", side_effect=probe):
             self.assertTrue(ieantn.progress("A.v1", True))
+
+    def test_transient_file_during_fingerprint_discards_result(self):
+        # Directory-entry ABA: a file that exists only while the probe runs
+        # leaves the final listing unchanged; the directory times do not.
+        def probe():
+            transient = self.node / "Auxiliary.lean"
+            transient.write_text("seen by the build", encoding="utf-8")
+            time.sleep(0.05)
+            transient.unlink()
+            return {"A.v1.main": "aa"}
+        with mock.patch.object(ieantn, "compute_fingerprints", side_effect=probe):
+            self.assertFalse(ieantn.fingerprint(False))
+        self.assertFalse((self.node / "fingerprints.json").exists())
+
+    def test_transient_file_during_progress_discards_result(self):
+        solution = self.root / "Solutions/A.v1"
+        solution.mkdir(parents=True)
+        (solution / "Solution.lean").write_text("before", encoding="utf-8")
+        def probe(_node):
+            transient = solution / "Auxiliary.lean"
+            transient.write_text("elaborated, then removed", encoding="utf-8")
+            time.sleep(0.05)
+            transient.unlink()
+            return True, ["Solution.lean:5"], {"A.v1.challenge_main": False}
+        with mock.patch.object(ieantn, "solution_holes", side_effect=probe):
+            self.assertFalse(ieantn.progress("A.v1", True))
+        self.assertNotIn("progress", ieantn.conclusions_of(ieantn.load_nodes()["A.v1"])[0])
+
+    def test_progress_publishes_when_the_probe_creates_nothing(self):
+        solution = self.root / "Solutions/A.v1"
+        solution.mkdir(parents=True)
+        (solution / "Solution.lean").write_text("unchanged", encoding="utf-8")
+        with mock.patch.object(ieantn, "solution_holes",
+                               return_value=(True, ["Solution.lean:5"], {"A.v1.challenge_main": False})):
+            self.assertTrue(ieantn.progress("A.v1", True))
+        self.assertTrue((solution / ".lake").is_dir())
+
+    def test_axiom_probe_file_is_not_written_into_the_solution(self):
+        solution = self.root / "Solutions/A.v1"
+        solution.mkdir(parents=True)
+        (solution / "lakefile.toml").write_text("", encoding="utf-8")
+        (solution / "comparator.json").write_text(
+            json.dumps({"theorem_names": ["A.v1.challenge_main"]}), encoding="utf-8")
+        before = sorted(p.name for p in solution.iterdir())
+        probes = []
+        def run(command, cwd=None, **_kwargs):
+            if command[-1].endswith(".lean") and "_ieantn_axioms_" in command[-1]:
+                probes.append(pathlib.Path(command[-1]))
+                self.assertEqual(sorted(p.name for p in solution.iterdir()), before)
+                return subprocess.CompletedProcess(command, 0,
+                                                   "'A.v1.challenge_main' depends on axioms: [propext]\n", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        with mock.patch.object(ieantn.subprocess, "run", side_effect=run):
+            result = ieantn.solution_holes("A.v1")
+        self.assertEqual(result, (True, [], {"A.v1.challenge_main": True}))
+        self.assertEqual(len(probes), 1)
+        self.assertTrue(probes[0].is_absolute())
+        self.assertNotIn(solution.resolve(), probes[0].resolve().parents)
+        self.assertFalse(probes[0].exists())
 
     def test_missing_second_receipt_fingerprint_rolls_back_first(self):
         self.write_node("A.v1", LITERATURE + LITERATURE.replace("main", "second"))

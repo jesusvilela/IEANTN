@@ -760,23 +760,31 @@ def _probe_digest(node: str | None) -> str:
         mode = status.st_mode
         if stat.S_ISDIR(mode):
             digest.update(b"D")
+            stamp_times(status)
             for child in sorted(path.iterdir()):
                 if child.name not in {".lake", ".git", "__pycache__"}:
                     visit(child)
         elif stat.S_ISREG(mode):
             digest.update(b"F")
             digest.update(hashlib.sha256(path.read_bytes()).digest())
-            # Equal bytes do not mean an unchanged history: a change reverted
-            # during the probe (ABA) leaves the content stamp intact. Writing
-            # moves the change time, which, unlike mtime, utime cannot reset.
-            # Windows reports creation time there, so fall back to mtime.
-            times = [status.st_mtime_ns]
-            if sys.platform != "win32":
-                times.append(status.st_ctime_ns)
-            for value in times:
-                digest.update(value.to_bytes(16, "big", signed=True))
+            stamp_times(status)
         else:
             raise ValueError(f"unsupported probe input: {path}")
+
+    def stamp_times(status: os.stat_result) -> None:
+        # Equal bytes, or an equal listing, do not mean an unchanged history: a
+        # change reverted during the probe (ABA), or a file created and deleted
+        # while the build saw it, leaves both intact. Writing a file, or adding
+        # or removing a directory entry, moves the change time, which, unlike
+        # mtime, utime cannot reset. Windows reports creation time there, so
+        # fall back to mtime. This holds for every directory in scope, so
+        # nothing may create scratch files there during a probe; `.lake` is
+        # created before capture for the same reason.
+        times = [status.st_mtime_ns]
+        if sys.platform != "win32":
+            times.append(status.st_ctime_ns)
+        for value in times:
+            digest.update(value.to_bytes(16, "big", signed=True))
 
     for path in roots:
         visit(path)
@@ -792,6 +800,16 @@ def _capture_probe(node: str | None) -> tuple[int, str] | None:
             if node is not None and node not in load_nodes():
                 print(f"no such node: {node}")
                 return None
+            if node is not None:
+                # A cold build creates `.lake` in the solution root, which would
+                # move the root's directory times mid-probe. Its contents are
+                # excluded, so creating it first keeps that from forcing a retry.
+                solution = SOLUTIONS / node
+                if solution.is_dir() and not solution.is_symlink():
+                    cache = solution / ".lake"
+                    if cache.is_symlink():
+                        raise ValueError(f"symlink in solution cache: {cache}")
+                    cache.mkdir(exist_ok=True)
             return _read_edit_epoch(), _probe_digest(node)
     except (OSError, ValueError, NodeEditBusy) as exc:
         print(f"error: cannot capture probe inputs: {exc}; retry", file=sys.stderr)
@@ -1632,21 +1650,20 @@ def solution_holes(node: str) -> tuple[bool, list[str], dict[str, bool]] | None:
     if not names:
         return (True, holes, {})
 
-    # Use an exclusive temporary file: a contributor may already have a scratch file named
-    # `_ieantn_axioms.lean`, and a progress report must never overwrite or delete it.
-    with tempfile.NamedTemporaryFile(mode="w", prefix="_ieantn_axioms_", suffix=".lean",
-                                     dir=directory, encoding="utf-8", delete=False) as handle:
-        probe = pathlib.Path(handle.name)
-    try:
-        module = settings.get("solution_module") or "Solution"
+    # The probe lives OUTSIDE the solution: `lake env lean` resolves the import through
+    # LEAN_PATH, not the file's location. A file created and deleted inside the solution would
+    # change its directory times, and `progress` stamps them to catch exactly that kind of
+    # transient source -- so a probe written there would make every run discard itself. It also
+    # cannot collide with a contributor's own scratch file.
+    module = settings.get("solution_module") or "Solution"
+    with tempfile.TemporaryDirectory(prefix="ieantn-axioms-") as scratch:
+        probe = pathlib.Path(scratch).resolve() / "_ieantn_axioms_probe.lean"
         probe.write_text(f"import {module}\n"
                          + "".join(f"#print axioms {name}\n" for name in names),
                          encoding="utf-8", newline="\n")
-        checked = subprocess.run(["lake", "env", "lean", probe.name], cwd=directory,
+        checked = subprocess.run(["lake", "env", "lean", str(probe)], cwd=directory,
                                  capture_output=True, text=True, encoding="utf-8",
                                  errors="replace")
-    finally:
-        probe.unlink(missing_ok=True)
     seen = (checked.stdout or "") + (checked.stderr or "")
     if checked.returncode != 0:
         print("  the axiom probe failed; progress cannot be recorded until it succeeds")
