@@ -2331,11 +2331,13 @@ def fingerprints_by_node(current: dict[str, str]) -> dict[pathlib.Path, dict[str
 def statement_sources() -> dict[str, str]:
     """`path -> sha256` for every file a conclusion's statement can depend on.
 
-    Vocabulary, and each node's `Conclusions.lean`, `Tables.lean` and `formalization.yaml`.
-    Nothing else: documentation, solutions and Lake's build cache cannot move a statement, so a
-    change to them is no reason to refuse.
+    Vocabulary and its umbrella module, which some conclusions import, and each node's
+    `Conclusions.lean`, `Tables.lean` and `formalization.yaml`. Nothing else: documentation,
+    solutions and Lake's build cache cannot move a statement, so a change to them is no reason to
+    refuse.
     """
-    paths = [*VOCAB_DIR.rglob("*.lean")] if VOCAB_DIR.is_dir() else []
+    paths = [VOCAB_DIR.with_suffix(".lean")]
+    paths.extend(VOCAB_DIR.rglob("*.lean") if VOCAB_DIR.is_dir() else ())
     for name in ("Conclusions.lean", "Tables.lean", "formalization.yaml"):
         paths.extend(NODES_DIR.rglob(name))
     return {rel(path): hashlib.sha256(path.read_bytes()).hexdigest()

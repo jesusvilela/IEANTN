@@ -3254,6 +3254,8 @@ class TestFingerprintSourcesStable(FixtureRepo):
             "conclusion": lambda: (directory / "Conclusions.lean").write_text("changed\n"),
             "vocabulary added": lambda: (self.root / "IEANTN" / "Vocabulary" / "X.lean")
             .write_text("def x := 1\n"),
+            "vocabulary umbrella": lambda: (self.root / "IEANTN" / "Vocabulary.lean")
+            .write_text("import IEANTN.Vocabulary.X\n"),
             "metadata": lambda: (directory / "formalization.yaml").write_text(
                 (directory / "formalization.yaml").read_text() + "# edited\n"),
             "malformed metadata": lambda: (directory / "formalization.yaml").write_text(
@@ -3270,6 +3272,7 @@ class TestFingerprintSourcesStable(FixtureRepo):
                 for path, content in original.items():
                     path.write_bytes(content)
                 (self.root / "IEANTN" / "Vocabulary" / "X.lean").unlink(missing_ok=True)
+                (self.root / "IEANTN" / "Vocabulary.lean").unlink(missing_ok=True)
 
     def test_a_vocabulary_deletion_is_detected(self) -> None:
         self.write_node("A.v1", LITERATURE)
