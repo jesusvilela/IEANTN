@@ -3224,3 +3224,82 @@ class TestRefutedConclusions(FixtureRepo):
         conclusion = ieantn.conclusions_of(ieantn.load_nodes()["A.v1"])[0]
         self.assertEqual(ieantn.designated_kind(conclusion), "literature")
         self.assertEqual(ieantn.display_kind("A.v1.main", conclusion), ieantn.REFUTED_KIND)
+
+
+class TestFingerprintSourcesStable(FixtureRepo):
+    """`fingerprint` must not publish digests of sources that moved while Lean computed them.
+
+    Regression test: an edit saved during `lake exe ieantn_hash` used to leave `fingerprints.json`
+    describing a tree that existed for neither the observation before the run nor the one after.
+    Lean is mocked; the real `compute_fingerprints` and publication run.
+    """
+
+    def _run(self, during=None) -> tuple[bool, str]:
+        def lean(command, **kwargs):
+            if during is not None:
+                during()
+            names = command[3:]
+            return unittest.mock.Mock(returncode=0, stderr="",
+                                      stdout=json.dumps({n: f"stmt {n}" for n in names}))
+        printed = io.StringIO()
+        with unittest.mock.patch.object(ieantn.subprocess, "run", side_effect=lean), \
+                contextlib.redirect_stdout(printed):
+            return ieantn.fingerprint(check_only=False), printed.getvalue()
+
+    def test_an_edit_during_computation_is_refused_and_nothing_written(self) -> None:
+        directory = self.write_node("A.v1", LITERATURE)
+        self.assertTrue(self._run()[0])
+        published = (directory / "fingerprints.json").read_text(encoding="utf-8")
+        edits = {
+            "conclusion": lambda: (directory / "Conclusions.lean").write_text("changed\n"),
+            "vocabulary added": lambda: (self.root / "IEANTN" / "Vocabulary" / "X.lean")
+            .write_text("def x := 1\n"),
+            "metadata": lambda: (directory / "formalization.yaml").write_text(
+                (directory / "formalization.yaml").read_text() + "# edited\n"),
+            "malformed metadata": lambda: (directory / "formalization.yaml").write_text(
+                "node: [unclosed\n"),
+        }
+        for label, edit in edits.items():
+            with self.subTest(label):
+                original = {p: p.read_bytes() for p in directory.iterdir()}
+                ok, out = self._run(edit)
+                self.assertFalse(ok)
+                self.assertIn("changed while Lean was computing", out)
+                self.assertEqual((directory / "fingerprints.json").read_text(encoding="utf-8"),
+                                 published)
+                for path, content in original.items():
+                    path.write_bytes(content)
+                (self.root / "IEANTN" / "Vocabulary" / "X.lean").unlink(missing_ok=True)
+
+    def test_a_vocabulary_deletion_is_detected(self) -> None:
+        self.write_node("A.v1", LITERATURE)
+        vocabulary = self.root / "IEANTN" / "Vocabulary" / "Y.lean"
+        vocabulary.write_text("def y := 1\n")
+        self.assertFalse(self._run(vocabulary.unlink)[0])
+
+    def test_unrelated_changes_are_tolerated(self) -> None:
+        directory = self.write_node("A.v1", LITERATURE)
+
+        def unrelated() -> None:
+            (self.root / "README.md").write_text("docs\n")
+            (self.root / ".lake" / "build").mkdir(parents=True)
+            (self.root / ".lake" / "build" / "x.olean").write_bytes(b"\0")
+
+        ok, _ = self._run(unrelated)
+        self.assertTrue(ok)
+        self.assertTrue((directory / "fingerprints.json").is_file())
+        before = (directory / "fingerprints.json").stat().st_mtime_ns
+        ok, out = self._run()
+        self.assertTrue(ok)
+        self.assertIn("wrote 0 of 1", out)
+        self.assertEqual((directory / "fingerprints.json").stat().st_mtime_ns, before)
+
+    def test_check_only_is_unaffected(self) -> None:
+        self.write_node("A.v1", LITERATURE)
+        self.assertTrue(self._run()[0])
+        with unittest.mock.patch.object(ieantn, "statement_sources",
+                                        side_effect=AssertionError("observed")), \
+                unittest.mock.patch.object(ieantn, "compute_fingerprints",
+                                           return_value={"A.v1.main": ieantn.hashlib.sha256(
+                                               b"stmt A.v1.main").hexdigest()}):
+            self.assertTrue(ieantn.fingerprint(check_only=True))

@@ -2328,6 +2328,20 @@ def fingerprints_by_node(current: dict[str, str]) -> dict[pathlib.Path, dict[str
     return split
 
 
+def statement_sources() -> dict[str, str]:
+    """`path -> sha256` for every file a conclusion's statement can depend on.
+
+    Vocabulary, and each node's `Conclusions.lean`, `Tables.lean` and `formalization.yaml`.
+    Nothing else: documentation, solutions and Lake's build cache cannot move a statement, so a
+    change to them is no reason to refuse.
+    """
+    paths = [*VOCAB_DIR.rglob("*.lean")] if VOCAB_DIR.is_dir() else []
+    for name in ("Conclusions.lean", "Tables.lean", "formalization.yaml"):
+        paths.extend(NODES_DIR.rglob(name))
+    return {rel(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(paths) if path.is_file()}
+
+
 def fingerprint(check_only: bool) -> bool:
     """Maintain each node's `fingerprints.json`.
 
@@ -2340,7 +2354,14 @@ def fingerprint(check_only: bool) -> bool:
     every pair, since the file was sorted by name and both sides wrote into it. Sharded, two
     branches collide only when they touch the same node, which is a collision worth having.
     """
+    before = None if check_only else statement_sources()
     current = compute_fingerprints()
+    # Compared before anything is reloaded, so an edit caught half-written -- malformed YAML
+    # included -- is reported as a change rather than as a parse error.
+    if before is not None and statement_sources() != before:
+        print("error: statement sources changed while Lean was computing fingerprints; "
+              "nothing written. Re-run `ieantn.py fingerprint` once the edit is finished.")
+        return False
     recorded = recorded_fingerprints()
 
     if not check_only:
